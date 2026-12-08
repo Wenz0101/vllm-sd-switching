@@ -14,14 +14,8 @@ LOG_FILE="/home/wenv/vllm-v0.26.0/logs/serve_vllm.log"
 CACHE_ROOT="${CACHE_ROOT:-/home/wenv/.cache/vllm-dflash-engine}"
 CONDA_ENV="vllm-v0.26.0"
 
-ENABLE_DYNAMIC_SD="${ENABLE_DYNAMIC_SD:-1}"
-DRAFTER_NUM_LAYERS="${DRAFTER_NUM_LAYERS:-4}"
 LOG_DRAFT_VERIFY_TIME="${LOG_DRAFT_VERIFY_TIME:-false}"
 
-if ! [[ "$DRAFTER_NUM_LAYERS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "DRAFTER_NUM_LAYERS must be a positive integer" >&2
-    exit 1
-fi
 if [[ "$LOG_DRAFT_VERIFY_TIME" != "true" && "$LOG_DRAFT_VERIFY_TIME" != "false" ]]; then
     echo "LOG_DRAFT_VERIFY_TIME must be true or false" >&2
     exit 1
@@ -35,38 +29,19 @@ export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 export VLLM_CACHE_ROOT="$CACHE_ROOT"
 
 export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_BATCH_INVARIANT=1
 
 mkdir -p "$(dirname "$LOG_FILE")" "$CACHE_ROOT"
 
-# Use one config (the original script overwrote SPECULATIVE_CONFIG).
-if [[ "$ENABLE_DYNAMIC_SD" == "1" ]]; then
-    SPECULATIVE_CONFIG=$(cat <<JSON
+SPECULATIVE_CONFIG=$(cat <<JSON
 {
   "method": "dflash",
   "model": "$SPEC_MODEL",
-  "drafter_num_layers": $DRAFTER_NUM_LAYERS,
-  "log_draft_verify_time": $LOG_DRAFT_VERIFY_TIME,
-  "num_speculative_tokens": $NUM_SPEC_TOKENS,
-  "num_speculative_tokens_per_batch_size": [
-    [1, 8, 15],
-    [9, 16, 15],
-    [17, 256, 15]
-  ]
-}
-JSON
-)
-else
-    SPECULATIVE_CONFIG=$(cat <<JSON
-{
-  "method": "dflash",
-  "model": "$SPEC_MODEL",
-  "drafter_num_layers": $DRAFTER_NUM_LAYERS,
   "log_draft_verify_time": $LOG_DRAFT_VERIFY_TIME,
   "num_speculative_tokens": $NUM_SPEC_TOKENS
 }
 JSON
 )
-fi
 
 printf '%s\n' "==================================================" \
     "Launching vLLM v0.26.0 with DFlash" \
@@ -74,8 +49,6 @@ printf '%s\n' "==================================================" \
     "DFlash draft: $SPEC_MODEL" \
     "Served model: $SERVED_MODEL_NAME" \
     "Spec tokens:  $NUM_SPEC_TOKENS" \
-    "Dynamic SD:   $ENABLE_DYNAMIC_SD" \
-    "Draft layers: $DRAFTER_NUM_LAYERS" \
     "Timing logs:  $LOG_DRAFT_VERIFY_TIME" \
     "GPU / TP:     $GPU / $TP" \
     "Port:         $PORT" \

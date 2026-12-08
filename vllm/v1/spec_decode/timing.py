@@ -51,7 +51,6 @@ def start_spec_decode_timer(
             torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         ),
         "method": config.method,
-        "drafter_num_layers": config.drafter_num_layers,
         **metadata,
     }
     # Print before starting the interval so log I/O is excluded from the duration.

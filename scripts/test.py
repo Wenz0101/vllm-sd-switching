@@ -198,18 +198,12 @@ def main():
                         help="Total requests; 0 uses all usable rows after offset")
     parser.add_argument("--batch-size", type=int, default=64, help="Concurrent requests per batch")
     parser.add_argument("--max-tokens", type=int, default=1024)
-    parser.add_argument(
-        "--drafter-num-layers", type=int, default=None,
-        help=("Experiment label. Start the server with "
-              "--speculative-config '{\"drafter_num_layers\": N}' to apply it."),
-    )
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--metrics-wait", type=float, default=1.0)
     parser.add_argument("--log-file", default=None, help="Full JSONL responses and summary")
     args = parser.parse_args()
     if (args.requests < 0 or args.offset < 0 or args.batch_size <= 0 or args.max_tokens <= 0
-            or args.wait < 0 or args.timeout <= 0 or args.metrics_wait < 0
-            or (args.drafter_num_layers is not None and args.drafter_num_layers <= 0)):
+            or args.wait < 0 or args.timeout <= 0 or args.metrics_wait < 0):
         parser.error("requests/offset/waits >= 0; batch-size/max-tokens/timeout > 0")
 
     items, total_dataset_prompts = load_mbpp(
@@ -246,7 +240,6 @@ def main():
             "server": args.server, "model": args.model,
             "requests": n_requests, "batch_size": args.batch_size,
             "max_tokens": args.max_tokens, "metrics_before": before,
-            "drafter_num_layers": args.drafter_num_layers,
         })
         for start_idx in range(0, n_requests, args.batch_size):
             count = min(args.batch_size, n_requests - start_idx)
@@ -305,7 +298,6 @@ def main():
                                     if all_latencies else None),
             "metrics_before": before, "metrics_after": after, "metric_deltas": diffs,
             "acceptance_ratio": ratio,
-            "drafter_num_layers": args.drafter_num_layers,
         }
         save_jsonl(log, summary)
 

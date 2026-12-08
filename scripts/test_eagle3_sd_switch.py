@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Record concurrent MBPP prompt outputs under Eagle3 SD switch modes.
+"""Record concurrent MBPP prompt outputs under speculative-decoding switch modes.
 
-Start the server separately with launch-vllm-026-eagle3.sh, then run this
-script once per mode. This script never starts or stops the server.
+Start a server with any supported speculative method (for example Eagle3,
+DFlash, or DSpark), then run this script once per mode. This script never
+starts or stops the server.
 
 Examples:
     python scripts/test_eagle3_sd_switch.py nonsd
-    python scripts/test_eagle3_sd_switch.py eagle
+    python scripts/test_eagle3_sd_switch.py sd
     python scripts/test_eagle3_sd_switch.py sd-to-nonsd
     python scripts/test_eagle3_sd_switch.py nonsd-to-sd
     python scripts/test_eagle3_sd_switch.py sd-to-nonsd --count 16 \
       --switch-after-seconds 0.5
 
 Each invocation writes a separate JSONL output file by default.
-Use --count 16 to exercise the schedule's 16+ batch-size range as well.
+For transition modes, the toggle is sent after all requests have started
+streaming; the engine applies it to subsequent scheduler iterations.
 """
 
 from __future__ import annotations
@@ -143,7 +145,7 @@ def set_speculative_decoding(base_url: str, api_key: str, enabled: bool) -> None
     if result.get("status") != "success":
         raise TestError(
             "The server did not apply the SD toggle. Make sure it uses the modified "
-            "vLLM source and has Eagle3 configured. "
+            "vLLM source and has a speculative decoding method configured. "
             f"Response: {result}"
         )
     if result.get("speculative_decoding_enabled") is not enabled:
@@ -221,7 +223,7 @@ def run_batch(args: argparse.Namespace) -> Path:
     )
     wait_for_server(base_url, args.api_key, args.wait)
 
-    starts_with_sd = args.mode in ("eagle", "sd-to-nonsd")
+    starts_with_sd = args.mode in ("sd", "eagle", "sd-to-nonsd")
     set_speculative_decoding(base_url, args.api_key, starts_with_sd)
 
     condition = threading.Condition()
@@ -319,7 +321,7 @@ def run_batch(args: argparse.Namespace) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=("nonsd", "eagle", "sd-to-nonsd", "nonsd-to-sd")
+        "mode", choices=("nonsd", "sd", "eagle", "sd-to-nonsd", "nonsd-to-sd")
     )
     parser.add_argument("--dataset", type=Path, default=Path(DEFAULT_DATASET))
     parser.add_argument("--prompt-column", default="text")
