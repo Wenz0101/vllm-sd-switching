@@ -88,6 +88,23 @@ class SpeculativeConfig:
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
     number in the draft model config if present, otherwise, it is required."""
+    drafter_num_layers: int | None = Field(default=None, gt=0)
+    """Run only N layers of a DFlash or DSpark drafter.
+
+    All drafter weights are still loaded. When unset, all eligible layers run.
+    """
+    drafter_skip_layers: list[int] = Field(default_factory=list)
+    """Zero-based drafter layer indices to exclude from execution.
+
+    When drafter_num_layers is set, that many remaining layers are run in
+    ascending index order. All drafter weights are still loaded.
+    """
+    log_draft_verify_time: bool = False
+    """Print synchronized draft/verify timestamps for DFlash and DSpark.
+
+    This profiling option synchronizes the GPU at each stage boundary and
+    changes execution overlap. Disabled by default.
+    """
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
@@ -310,6 +327,8 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+        factors.append(self.drafter_num_layers)
+        factors.append(tuple(self.drafter_skip_layers))
 
         if uses_aux_hidden_states and self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())

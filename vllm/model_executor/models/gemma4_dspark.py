@@ -175,6 +175,7 @@ class Gemma4DSparkModel(DFlashQwen3Model):
             )
             for i in range(config.num_hidden_layers)
         )
+        self._configure_active_layers(vllm_config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
@@ -190,7 +191,9 @@ class Gemma4DSparkModel(DFlashQwen3Model):
         return self.embed_tokens(input_ids) * self.normalizer
 
     def _build_fused_kv_buffers(self) -> None:
-        layers_attn = [layer.self_attn for layer in self.layers]
+        layers_attn = [
+            self.layers[index].self_attn for index in self.active_layer_indices
+        ]
         attn0 = layers_attn[0]
         assert all(a.use_k_eq_v for a in layers_attn), (
             "Gemma4 DSpark fused precompute assumes uniform attention_k_eq_v layers"
@@ -204,7 +207,10 @@ class Gemma4DSparkModel(DFlashQwen3Model):
         self._head_dim = attn0.head_dim
         self._num_kv_heads = attn0.num_kv_heads
         self._rms_norm_eps = attn0.q_norm.variance_epsilon
-        self._attn_layers = [layer.self_attn.attn for layer in self.layers]
+        self._attn_layers = [
+            self.layers[index].self_attn.attn
+            for index in self.active_layer_indices
+        ]
 
     def _build_context_kv_buffers(
         self, layers_attn: list[nn.Module], has_bias: bool
@@ -258,7 +264,8 @@ class Gemma4DSparkModel(DFlashQwen3Model):
         hidden_states = (
             self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
         )
-        for layer in self.layers:
+        for index in self.active_layer_indices:
+            layer = self.layers[index]
             hidden_states, _ = layer(positions, hidden_states, None)
         return self.norm(hidden_states)
 

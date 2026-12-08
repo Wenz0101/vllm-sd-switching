@@ -394,6 +394,7 @@ class DFlashQwen3Model(nn.Module):
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
         )
+        self._configure_active_layers(vllm_config)
         if self.use_aux_hidden_state:
             num_features_to_use = self.config.num_hidden_layers
             if "target_layer_ids" in drafter_config:
@@ -420,6 +421,34 @@ class DFlashQwen3Model(nn.Module):
         self.norm = RMSNorm(
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,
+        )
+
+    def _configure_active_layers(self, vllm_config: VllmConfig) -> None:
+        speculative_config = vllm_config.speculative_config
+        requested = speculative_config.drafter_num_layers
+        skipped = speculative_config.drafter_skip_layers
+        if len(set(skipped)) != len(skipped):
+            raise ValueError(f"drafter_skip_layers contains duplicates: {skipped}")
+        invalid = [index for index in skipped if index < 0 or index >= len(self.layers)]
+        if invalid:
+            raise ValueError(
+                f"drafter_skip_layers indices must be in [0, {len(self.layers) - 1}], "
+                f"got {invalid}"
+            )
+        eligible = [index for index in range(len(self.layers)) if index not in skipped]
+        count = len(eligible) if requested is None else requested
+        if not 1 <= count <= len(eligible):
+            raise ValueError(
+                f"drafter_num_layers must be in [1, {len(eligible)}] after skipping "
+                f"layers {skipped}, got {count}"
+            )
+        self.active_layer_indices = eligible[:count]
+        self.num_active_layers = len(self.active_layer_indices)
+        logger.info_once(
+            "DFlash/DSpark drafter runs layers %s (%d of %d total)",
+            tuple(self.active_layer_indices),
+            self.num_active_layers,
+            len(self.layers),
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -460,7 +489,9 @@ class DFlashQwen3Model(nn.Module):
         layer so that precompute_and_store_context_kv can run one fused
         GEMM for all layers at once. Also aliases the weight of the hidden_norm.
         """
-        layers_attn = [layer.self_attn for layer in self.layers]
+        layers_attn = [
+            self.layers[index].self_attn for index in self.active_layer_indices
+        ]
         attn0 = layers_attn[0]
         has_bias = attn0.qkv_proj.bias is not None
 
@@ -493,7 +524,9 @@ class DFlashQwen3Model(nn.Module):
             ), "All layers must have the same attn config for DFlash precomputation"
 
         # References to inner Attention layers for direct cache writes
-        self._attn_layers = [layer.self_attn.attn for layer in self.layers]
+        self._attn_layers = [
+            self.layers[index].self_attn.attn for index in self.active_layer_indices
+        ]
 
     def _project_context_kv(
         self,
@@ -623,7 +656,8 @@ class DFlashQwen3Model(nn.Module):
         hidden_states = input_embeds
 
         residual = None
-        for layer in self.layers:
+        for index in self.active_layer_indices:
+            layer = self.layers[index]
             hidden_states, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,

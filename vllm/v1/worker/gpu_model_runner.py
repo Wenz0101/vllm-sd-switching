@@ -206,6 +206,12 @@ from vllm.v1.spec_decode.ngram_proposer_gpu import (
 )
 from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+from vllm.v1.spec_decode.timing import (
+    finish_spec_decode_timer,
+    pause_spec_decode_timer,
+    resume_spec_decode_timer,
+    start_spec_decode_timer,
+)
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
@@ -4376,8 +4382,7 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = (
-            scheduler_output.spec_decode_enabled
-            and self.speculative_config is not None
+            scheduler_output.spec_decode_enabled and self.speculative_config is not None
         )
         # Update the EPLB meta.
         if self.eplb_state is not None:
@@ -4386,6 +4391,14 @@ class GPUModelRunner(
                 num_tokens_unpadded,
                 ubatch_slices_padded,
             )
+        self._spec_verify_timer = start_spec_decode_timer(
+            self.speculative_config,
+            self.device,
+            "verify",
+            enabled=use_spec_decode and get_pp_group().is_last_rank,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens_unpadded,
+        )
         with (
             set_forward_context(
                 attn_metadata,
@@ -4489,6 +4502,11 @@ class GPUModelRunner(
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
 
+        # Verify time covers the target forward/logits and the correction
+        # sample phase, while excluding the gap between execute_model and
+        # sample_tokens.
+        pause_spec_decode_timer(self._spec_verify_timer)
+
         return None
 
     def _input_fits_in_drafter(
@@ -4542,8 +4560,11 @@ class GPUModelRunner(
                 scheduler_output, grammar_output, self.input_batch, logits
             )
 
+        resume_spec_decode_timer(self._spec_verify_timer)
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+        finish_spec_decode_timer(self._spec_verify_timer)
+        self._spec_verify_timer = None
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
@@ -4567,6 +4588,12 @@ class GPUModelRunner(
 
         def propose_draft_token_ids(sampled_token_ids):
             assert spec_decode_common_attn_metadata is not None
+            draft_timer = start_spec_decode_timer(
+                self.speculative_config,
+                self.device,
+                "draft",
+                num_reqs=self.input_batch.num_reqs,
+            )
             with record_function_or_nullcontext("gpu_model_runner: draft"):
                 self._draft_token_ids = self.propose_draft_token_ids(
                     scheduler_output,
@@ -4580,6 +4607,7 @@ class GPUModelRunner(
                     slot_mappings,
                 )
                 self._copy_draft_token_ids_to_cpu(scheduler_output)
+                finish_spec_decode_timer(draft_timer)
 
         spec_config = (
             self.speculative_config if scheduler_output.spec_decode_enabled else None

@@ -51,6 +51,12 @@ from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.spec_decode.timing import (
+    finish_spec_decode_timer,
+    pause_spec_decode_timer,
+    resume_spec_decode_timer,
+    start_spec_decode_timer,
+)
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
@@ -1320,6 +1326,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Update the EPLB meta.
         self.eplb.prepare_forward(self.model_config, input_batch.num_tokens)
 
+        self._spec_verify_timer = start_spec_decode_timer(
+            self.vllm_config.speculative_config,
+            self.device,
+            "verify",
+            enabled=(
+                not dummy_run
+                and self.is_last_pp_rank
+                and scheduler_output.spec_decode_enabled
+                and bool(scheduler_output.scheduled_spec_decode_tokens)
+            ),
+            num_reqs=input_batch.num_reqs,
+            num_tokens=input_batch.num_tokens,
+        )
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -1385,6 +1404,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             finished_req_ids=finished_req_ids,
             spec_decode_enabled=scheduler_output.spec_decode_enabled,
         )
+        pause_spec_decode_timer(self._spec_verify_timer)
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: return IntermediateTensors for sending.
@@ -1432,9 +1452,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pcp_manager, hidden_states, input_batch
         )
 
+        resume_spec_decode_timer(self._spec_verify_timer)
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        finish_spec_decode_timer(self._spec_verify_timer)
+        self._spec_verify_timer = None
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -1510,6 +1533,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if hasattr(self.model, "get_mtp_target_hidden_states"):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
                 spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+            draft_timer = start_spec_decode_timer(
+                self.vllm_config.speculative_config,
+                self.device,
+                "draft",
+                num_reqs=input_batch.num_reqs,
+            )
             draft_tokens = self.speculator.propose(
                 input_batch,
                 attn_metadata,
@@ -1524,6 +1553,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.sampler.sampling_states.seeds.gpu,
                 mm_inputs=mm_inputs,
             )
+            finish_spec_decode_timer(draft_timer)
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
         elif self.speculator is not None:
             # Do not retain tokens from the previous speculative step. If SD is

@@ -114,6 +114,7 @@ class DFlashLagunaModel(DFlashQwen3Model, EagleModelMixin):
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
         )
+        self._configure_active_layers(vllm_config)
         for layer in self.layers:
             if getattr(layer.self_attn, "sliding_window", None) is not None:
                 # DFlash inserts verifier-context K/V at absolute cache slots.
@@ -165,7 +166,11 @@ class DFlashLagunaModel(DFlashQwen3Model, EagleModelMixin):
         else:
             self._kv_biases = None
         self._input_layernorm_weights = torch.stack(
-            [layer.input_layernorm.weight.data for layer in self.layers], dim=0
+            [
+                layer.input_layernorm.weight.data
+                for layer in self.layers[: self.num_active_layers]
+            ],
+            dim=0,
         ).contiguous()
         self._k_norm_weights = torch.stack(
             [a.k_norm.weight.data for a in layers_attn], dim=0

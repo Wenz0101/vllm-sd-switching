@@ -79,6 +79,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             decode_query_len=1,
+            # Internal draft decode steps always process one token. The
+            # batch-size dynamic-SD schedule applies to target decode shapes,
+            # not these fixed one-token draft steps.
+            use_dynamic_sd_schedule=False,
         )
 
     def capture(self) -> None:

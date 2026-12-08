@@ -59,6 +59,40 @@ class DSparkDeepseekV4Model(nn.Module):
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
 
         self.num_dspark_layers = getattr(config, "n_mtp_layers", None) or 3
+        speculative_config = vllm_config.speculative_config
+        requested_num_layers = speculative_config.drafter_num_layers
+        skipped_layers = speculative_config.drafter_skip_layers
+        if len(set(skipped_layers)) != len(skipped_layers):
+            raise ValueError(
+                f"drafter_skip_layers contains duplicates: {skipped_layers}"
+            )
+        invalid = [
+            index
+            for index in skipped_layers
+            if index < 0 or index >= self.num_dspark_layers
+        ]
+        if invalid:
+            raise ValueError(
+                f"drafter_skip_layers indices must be in "
+                f"[0, {self.num_dspark_layers - 1}], got {invalid}"
+            )
+        eligible_layers = [
+            index
+            for index in range(self.num_dspark_layers)
+            if index not in skipped_layers
+        ]
+        active_count = (
+            len(eligible_layers)
+            if requested_num_layers is None
+            else requested_num_layers
+        )
+        if not 1 <= active_count <= len(eligible_layers):
+            raise ValueError(
+                f"drafter_num_layers must be in [1, {len(eligible_layers)}] "
+                f"after skipping layers {skipped_layers}, got {active_count}"
+            )
+        self.active_layer_indices = eligible_layers[:active_count]
+        self.num_active_layers = len(self.active_layer_indices)
 
         # Shared with target (aliased by speculator loading utility).
         self.embed_tokens = VocabParallelEmbedding(
@@ -135,7 +169,8 @@ class DSparkDeepseekV4Model(nn.Module):
         ``main_x``, via that layer's own wkv + kv_norm + RoPE + quant, then
         writes it at the layer's context slots.
         """
-        for i, layer in enumerate(self.layers):
+        for i, layer_idx in enumerate(self.active_layer_indices):
+            layer = self.layers[layer_idx]
             slot_mapping = (
                 None if context_slot_mappings is None else context_slot_mappings[i]
             )
@@ -160,7 +195,8 @@ class DSparkDeepseekV4Model(nn.Module):
         hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
 
         residual = post_mix = res_mix = None
-        for layer in self.layers:
+        for layer_idx in self.active_layer_indices:
+            layer = self.layers[layer_idx]
             hidden_states, residual, post_mix, res_mix = layer(
                 hidden_states,
                 positions,
