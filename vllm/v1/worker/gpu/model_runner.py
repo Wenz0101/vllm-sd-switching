@@ -1206,6 +1206,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
         )
 
+        if (
+            not scheduler_output.spec_decode_enabled
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc.uniform_token_count == 1
+        ):
+            logger.info_once("Non-SD decode is using a FULL CUDA graph.")
+
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -1403,6 +1410,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             aux_hidden_states=aux_hidden_states,
             finished_req_ids=finished_req_ids,
             spec_decode_enabled=scheduler_output.spec_decode_enabled,
+            num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
         )
         pause_spec_decode_timer(self._spec_verify_timer)
 
@@ -1427,7 +1435,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         spec_decode_enabled = self.execute_model_state.spec_decode_enabled
+        num_spec_tokens_to_schedule = (
+            self.execute_model_state.num_spec_tokens_to_schedule
+        )
         self.execute_model_state = None
+
+        should_propose = spec_decode_enabled and num_spec_tokens_to_schedule > 0
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: hidden_states is None because this rank produced
@@ -1498,7 +1511,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         if (
-            spec_decode_enabled
+            should_propose
             and self.speculator is not None
             and self.speculator.supports_mm_inputs
         ):
@@ -1523,7 +1536,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None and spec_decode_enabled:
+        if self.speculator is not None and should_propose:
             assert self.sampler is not None
             # Let the target override the hidden state fed to the drafter
             # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
@@ -1562,7 +1575,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.draft_tokens_handler.clear()
 
         if self.num_speculative_steps > 0 and (
-            spec_decode_enabled or self.speculator is None
+            should_propose or self.speculator is None
         ):
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
@@ -1691,6 +1704,7 @@ class ExecuteModelState(NamedTuple):
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
     spec_decode_enabled: bool
+    num_spec_tokens_to_schedule: int
 
 
 def sort_batch_req_ids(

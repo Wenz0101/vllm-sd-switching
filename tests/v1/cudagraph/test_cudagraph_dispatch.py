@@ -76,6 +76,44 @@ def _create_vllm_config(
     return mock_config
 
 
+def test_spec_engine_captures_separate_non_spec_decode_graphs():
+    comp_config = CompilationConfig(
+        cudagraph_mode="FULL_DECODE_ONLY",
+        mode=CompilationMode.NONE,
+        cudagraph_capture_sizes=[4, 8, 16, 32],
+    )
+    config = _create_vllm_config(comp_config, max_num_seqs=8)
+    config.num_speculative_tokens = 3
+    config.speculative_config = MagicMock()
+    config.speculative_config.uses_dynamic_speculative_decoding.return_value = False
+
+    dispatcher = CudagraphDispatcher(config)
+    dispatcher.initialize_cudagraph_keys(
+        comp_config.cudagraph_mode, uniform_decode_query_len=4
+    )
+
+    capture_descs = dispatcher.get_capture_descs()
+    full_descs = dict(capture_descs)[CUDAGraphMode.FULL]
+    assert {d.uniform_decode_query_len for d in full_descs} == {1, 4}
+    assert full_descs[0].uniform_decode_query_len == 4
+
+    mode, non_spec_desc = dispatcher.dispatch(
+        num_tokens=3, uniform_decode=True, uniform_decode_query_len=1
+    )
+    assert mode == CUDAGraphMode.FULL
+    assert non_spec_desc == BatchDescriptor(
+        num_tokens=4, num_reqs=4, uniform=True, uniform_decode_query_len=1
+    )
+
+    mode, spec_desc = dispatcher.dispatch(
+        num_tokens=8, uniform_decode=True, uniform_decode_query_len=4
+    )
+    assert mode == CUDAGraphMode.FULL
+    assert spec_desc == BatchDescriptor(
+        num_tokens=8, num_reqs=2, uniform=True, uniform_decode_query_len=4
+    )
+
+
 class TestCudagraphDispatcher:
     @pytest.mark.parametrize(
         "cudagraph_mode_str,compilation_mode,lora_config",

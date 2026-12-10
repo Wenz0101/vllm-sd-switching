@@ -826,6 +826,15 @@ class VllmConfig:
         ):
             return
 
+        # The V1 runner can use the separately captured single-token decode
+        # graph while routing dynamic verification lengths through PIECEWISE.
+        if (
+            self.compilation_config.cudagraph_mode
+            == CUDAGraphMode.FULL_AND_PIECEWISE
+            and speculative_config.use_eagle()
+        ):
+            return
+
         logger.warning_once(
             "Dynamic speculative decoding changes the target verification "
             "length at runtime. Overriding cudagraph_mode from %s to "

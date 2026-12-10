@@ -3902,6 +3902,8 @@ class GPUModelRunner(
         force_has_lora: bool | None = None,
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
+        uniform_decode_query_len: int | None = None,
+        allow_full_cudagraph: bool = True,
     ) -> tuple[
         CUDAGraphMode,
         BatchDescriptor,
@@ -3909,9 +3911,12 @@ class GPUModelRunner(
         torch.Tensor | None,
         CUDAGraphStat | None,
     ]:
+        uniform_decode_query_len = (
+            uniform_decode_query_len or self.uniform_decode_query_len
+        )
         uniform_decode = self._is_uniform_decode(
             max_num_scheduled_tokens=max_num_scheduled_tokens,
-            uniform_decode_query_len=self.uniform_decode_query_len,
+            uniform_decode_query_len=uniform_decode_query_len,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             force_uniform_decode=force_uniform_decode,
@@ -3938,12 +3943,16 @@ class GPUModelRunner(
                 has_lora=has_lora,
                 uniform_decode=uniform_decode,
                 num_active_loras=num_active_loras,
+                uniform_decode_query_len=uniform_decode_query_len,
                 valid_modes={CUDAGraphMode.NONE} if force_eager else valid_modes,
                 invalid_modes={CUDAGraphMode.FULL} if disable_full else None,
             )
 
         cudagraph_mode, batch_descriptor = dispatch_cudagraph(
-            num_tokens_padded, disable_full=use_cascade_attn or has_encoder_output
+            num_tokens_padded,
+            disable_full=(
+                use_cascade_attn or has_encoder_output or not allow_full_cudagraph
+            ),
         )
         num_tokens_padded = batch_descriptor.num_tokens
         if self.compilation_config.pass_config.enable_sp:
@@ -4205,6 +4214,15 @@ class GPUModelRunner(
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+            single_token_decode = (
+                max_num_scheduled_tokens == 1
+                and not scheduler_output.scheduled_spec_decode_tokens
+            )
+            dynamic_sd = (
+                self.speculative_config is not None
+                and self.speculative_config.uses_dynamic_speculative_decoding()
+            )
+
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
@@ -4233,7 +4251,20 @@ class GPUModelRunner(
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+                uniform_decode_query_len=(
+                    1 if single_token_decode else self.uniform_decode_query_len
+                ),
+                allow_full_cudagraph=not dynamic_sd or single_token_decode,
             )
+
+            if (
+                dynamic_sd
+                and single_token_decode
+                and cudagraph_mode == CUDAGraphMode.FULL
+            ):
+                logger.info_once(
+                    "Dynamic SD single-token decode is using a FULL CUDA graph."
+                )
 
             logger.debug(
                 "Running batch with cudagraph_mode: %s, batch_descriptor: %s, "
@@ -5821,6 +5852,7 @@ class GPUModelRunner(
         is_graph_capturing: bool = False,
         num_active_loras: int = 0,
         profile_seq_lens: int | None = None,
+        uniform_decode_query_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Run a dummy forward pass to warm up/profile run or capture the
@@ -5873,7 +5905,10 @@ class GPUModelRunner(
         # When setting max_query_len = 1, we switch to and capture the optimized
         # routine of FA2 for pure decode, i.e., Flashdecode + an optimization
         # for GQA/MQA.
-        max_query_len = self.uniform_decode_query_len if uniform_decode else num_tokens
+        uniform_decode_query_len = (
+            uniform_decode_query_len or self.uniform_decode_query_len
+        )
+        max_query_len = uniform_decode_query_len if uniform_decode else num_tokens
 
         # Set num_scheduled_tokens based on num_tokens and max_num_seqs
         # for dummy run with LoRA so that the num_reqs collectively
@@ -5933,6 +5968,7 @@ class GPUModelRunner(
                 # `force_num_active_loras` is used for cudagraph capture; because we
                 # need to capture graphs for specific num_active_loras counts
                 force_num_active_loras=num_active_loras,
+                uniform_decode_query_len=uniform_decode_query_len,
             )
         )
 
@@ -6052,7 +6088,10 @@ class GPUModelRunner(
                     ubatch_slices=(ubatch_slices_padded if pad_attn else ubatch_slices),
                     for_cudagraph_capture=is_graph_capturing,
                     slot_mappings=slot_mappings_by_group,
-                    use_spec_decode=self.speculative_config is not None,
+                    use_spec_decode=(
+                        self.speculative_config is not None
+                        and (not uniform_decode or uniform_decode_query_len > 1)
+                    ),
                 )
 
         with self.maybe_dummy_run_with_lora(
@@ -6916,6 +6955,7 @@ class GPUModelRunner(
                 remove_lora=False,
                 num_active_loras=desc.num_active_loras,
                 profile_seq_lens=profile_seq_lens,
+                uniform_decode_query_len=desc.uniform_decode_query_len,
             )
         with (
             profiler,
@@ -6933,6 +6973,7 @@ class GPUModelRunner(
                 num_active_loras=desc.num_active_loras,
                 is_graph_capturing=True,
                 profile_seq_lens=profile_seq_lens,
+                uniform_decode_query_len=desc.uniform_decode_query_len,
             )
 
     def _capture_cudagraphs(

@@ -44,6 +44,8 @@ class BatchDescriptor:
     """
     True if all the requests in the batch have the same number of tokens.
     """
+    uniform_decode_query_len: int = 1
+    """Query length used to capture a uniform decode graph."""
     has_lora: bool = False
     """
     Whether this batch has active LoRA adapters.

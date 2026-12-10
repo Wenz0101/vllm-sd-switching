@@ -69,6 +69,14 @@ class CudagraphDispatcher:
         # Default cudagraph_mode to NONE until initialize_cudagraph_keys is called
         self.cudagraph_mode = CUDAGraphMode.NONE
 
+    @staticmethod
+    def _compute_padding_map(capture_sizes: list[int], max_size: int) -> list[int]:
+        padded_sizes = [0] * (max_size + 1)
+        for end, start in zip(capture_sizes + [max_size + 1], [0] + capture_sizes):
+            for bs in range(start, end):
+                padded_sizes[bs] = start if bs == start else end
+        return padded_sizes
+
     def _compute_bs_to_padded_graph_size(self) -> None:
         """Pre-compute the mapping from batch size to padded graph size."""
         max_size = self.compilation_config.max_cudagraph_capture_size
@@ -79,16 +87,9 @@ class CudagraphDispatcher:
         assert capture_sizes is not None, (
             "Cudagraph capture sizes must be set when cudagraphs are enabled."
         )
-        self._bs_to_padded_graph_size: list[int] = [0] * (max_size + 1)
-        for end, start in zip(
-            capture_sizes + [max_size + 1],
-            [0] + capture_sizes,
-        ):
-            for bs in range(start, end):
-                if bs == start:
-                    self._bs_to_padded_graph_size[bs] = start
-                else:
-                    self._bs_to_padded_graph_size[bs] = end
+        self._bs_to_padded_graph_size = self._compute_padding_map(
+            capture_sizes, max_size
+        )
 
         # Validate that compile_sizes won't be changed by padding.
         # Only validate when cudagraphs are actually being used.
@@ -129,16 +130,47 @@ class CudagraphDispatcher:
             # No specialization: only capture graphs with LoRA active
             return [lora_config.max_loras + 1]
 
+    def _get_non_spec_decode_capture_sizes(self) -> list[int]:
+        max_capture_size = self.compilation_config.max_cudagraph_capture_size
+        assert max_capture_size is not None
+        max_size = min(
+            self.vllm_config.scheduler_config.max_num_seqs,
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            max_capture_size,
+        )
+        if max_size <= 0:
+            return []
+
+        if getattr(self.vllm_config, "performance_mode", None) == "interactivity":
+            sizes = list(range(1, min(max_size, 32) + 1))
+        else:
+            sizes = [size for size in (1, 2, 4) if size <= max_size]
+        if max_size >= 8:
+            sizes.extend(range(8, min(max_size + 1, 256), 8))
+        if max_size >= 256:
+            sizes.extend(range(256, max_size + 1, 16))
+        sizes.append(max_size)
+        return sorted(set(sizes))
+
     def _create_padded_batch_descriptor(
         self,
         num_tokens: int,
         uniform_decode: bool,
         has_lora: bool,
         num_active_loras: int = 0,
+        uniform_decode_query_len: int | None = None,
+        use_non_spec_decode_padding: bool = False,
     ) -> BatchDescriptor:
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
-        uniform_decode_query_len = self.uniform_decode_query_len
-        num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
+        uniform_decode_query_len = (
+            uniform_decode_query_len or self.uniform_decode_query_len
+        )
+        padding_map = (
+            self._bs_to_non_spec_decode_padded_graph_size
+            if use_non_spec_decode_padding
+            else self._bs_to_padded_graph_size
+        )
+        num_tokens_padded = padding_map[num_tokens]
 
         if uniform_decode and self.cudagraph_mode.has_mode(CUDAGraphMode.FULL):
             num_reqs = min(num_tokens_padded // uniform_decode_query_len, max_num_seqs)
@@ -146,11 +178,13 @@ class CudagraphDispatcher:
         else:
             uniform_decode = False
             num_reqs = min(num_tokens_padded, max_num_seqs)
+            uniform_decode_query_len = 1
 
         return BatchDescriptor(
             num_tokens=num_tokens_padded,
             num_reqs=num_reqs,
             uniform=uniform_decode,
+            uniform_decode_query_len=uniform_decode_query_len,
             has_lora=has_lora,
             num_active_loras=num_active_loras,
         )
@@ -220,6 +254,14 @@ class CudagraphDispatcher:
                 for x in self.compilation_config.cudagraph_capture_sizes
                 if x <= max_num_tokens and x >= uniform_decode_query_len
             ]
+            speculative_config = self.vllm_config.speculative_config
+            if (
+                speculative_config is not None
+                and speculative_config.uses_dynamic_speculative_decoding()
+            ):
+                # Dynamic verification lengths use PIECEWISE at runtime. Only
+                # the single-token decode FULL graphs are needed below.
+                cudagraph_capture_sizes_for_decode = []
             for bs, num_active_loras in product(
                 cudagraph_capture_sizes_for_decode, lora_cases
             ):
@@ -230,6 +272,25 @@ class CudagraphDispatcher:
                     ),
                 )
 
+            if self.vllm_config.speculative_config and uniform_decode_query_len > 1:
+                non_spec_sizes = self._get_non_spec_decode_capture_sizes()
+                if non_spec_sizes:
+                    self._bs_to_non_spec_decode_padded_graph_size = (
+                        self._compute_padding_map(non_spec_sizes, non_spec_sizes[-1])
+                    )
+                    for bs, num_active_loras in product(non_spec_sizes, lora_cases):
+                        self.add_cudagraph_key(
+                            CUDAGraphMode.FULL,
+                            self._create_padded_batch_descriptor(
+                                bs,
+                                True,
+                                num_active_loras > 0,
+                                num_active_loras,
+                                uniform_decode_query_len=1,
+                                use_non_spec_decode_padding=True,
+                            ),
+                        )
+
         self.keys_initialized = True
 
     def dispatch(
@@ -238,6 +299,7 @@ class CudagraphDispatcher:
         uniform_decode: bool = False,
         has_lora: bool = False,
         num_active_loras: int = 0,
+        uniform_decode_query_len: int | None = None,
         valid_modes: AbstractSet[CUDAGraphMode] | None = None,
         invalid_modes: AbstractSet[CUDAGraphMode] | None = None,
     ) -> tuple[CUDAGraphMode, BatchDescriptor]:
@@ -280,6 +342,17 @@ class CudagraphDispatcher:
         ):
             return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
 
+        use_non_spec_decode_padding = (
+            uniform_decode
+            and uniform_decode_query_len == 1
+            and hasattr(self, "_bs_to_non_spec_decode_padded_graph_size")
+        )
+        if (
+            use_non_spec_decode_padding
+            and num_tokens >= len(self._bs_to_non_spec_decode_padded_graph_size)
+        ):
+            return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+
         effective_num_active_loras = num_active_loras
         if has_lora and num_active_loras > 0:
             if self.specialize_lora_count:
@@ -301,7 +374,12 @@ class CudagraphDispatcher:
 
         normalized_uniform = uniform_decode and self.cudagraph_mode.separate_routine()
         batch_desc = self._create_padded_batch_descriptor(
-            num_tokens, normalized_uniform, has_lora, effective_num_active_loras
+            num_tokens,
+            normalized_uniform,
+            has_lora,
+            effective_num_active_loras,
+            uniform_decode_query_len=uniform_decode_query_len,
+            use_non_spec_decode_padding=use_non_spec_decode_padding,
         )
 
         if CUDAGraphMode.FULL in allowed_modes:
@@ -311,9 +389,15 @@ class CudagraphDispatcher:
                 return CUDAGraphMode.FULL, batch_desc_to_check
 
         if CUDAGraphMode.PIECEWISE in allowed_modes:
-            # also check if the relaxed key exists for more "general"
-            # piecewise cudagraph
-            batch_desc_to_check = replace(batch_desc, num_reqs=None, uniform=False)
+            # PIECEWISE graphs use the mixed-batch padding sizes and do not
+            # specialize on the uniform decode query length.
+            batch_desc_to_check = replace(
+                batch_desc,
+                num_tokens=self._bs_to_padded_graph_size[num_tokens],
+                num_reqs=None,
+                uniform=False,
+                uniform_decode_query_len=1,
+            )
             if batch_desc_to_check in self.cudagraph_keys[CUDAGraphMode.PIECEWISE]:
                 return CUDAGraphMode.PIECEWISE, batch_desc_to_check
 
@@ -345,6 +429,8 @@ class CudagraphDispatcher:
                     key=lambda d: (d.num_tokens, d.num_active_loras),
                     reverse=True,
                 )
+                if mode == CUDAGraphMode.FULL:
+                    descs.sort(key=lambda d: d.uniform_decode_query_len == 1)
                 result.append((mode, descs))
 
         return result

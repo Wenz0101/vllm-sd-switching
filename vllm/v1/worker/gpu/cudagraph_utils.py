@@ -113,6 +113,7 @@ class CudaGraphManager:
         decode_query_len: int,
         lora_capture_cases: list[int] | None = None,
         use_dynamic_sd_schedule: bool = True,
+        capture_non_spec_decode: bool = False,
     ):
         self.vllm_config = vllm_config
         self.device = device
@@ -122,6 +123,7 @@ class CudaGraphManager:
         self.cudagraph_mode = cudagraph_mode
         self.decode_query_len = decode_query_len
         self.use_dynamic_sd_schedule = use_dynamic_sd_schedule
+        self.capture_non_spec_decode = capture_non_spec_decode
 
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -216,11 +218,17 @@ class CudaGraphManager:
                 self.decode_query_len - self.vllm_config.num_speculative_tokens
             )
             # Each entry is (range_start, range_end, num_speculative_tokens).
+            # A draft manager can have no new sampled token, so K=0 yields
+            # query_len=0 and cannot form a CUDA graph.
             decode_query_lens = [
-                x[2] + num_new_sampled_tokens_per_step for x in num_spec_per_batch_size
+                query_len
+                for _, _, k in num_spec_per_batch_size
+                if (query_len := k + num_new_sampled_tokens_per_step) > 0
             ]
         else:
             decode_query_lens = [self.decode_query_len]
+        if self.capture_non_spec_decode and 1 not in decode_query_lens:
+            decode_query_lens.append(1)
 
         for num_tokens, num_active_loras in product(
             capture_sizes, self.lora_capture_cases
@@ -434,6 +442,9 @@ class ModelCudaGraphManager(CudaGraphManager):
             cudagraph_mode,
             decode_query_len,
             lora_capture_cases=lora_capture_cases,
+            capture_non_spec_decode=(
+                vllm_config.speculative_config is not None and decode_query_len > 1
+            ),
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

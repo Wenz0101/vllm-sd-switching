@@ -98,6 +98,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        schedule = self.speculative_config.num_speculative_tokens_per_batch_size
+        if schedule is not None and all(k == 0 for _, _, k in schedule):
+            cudagraph_mode = CUDAGraphMode.NONE
         wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         supports_full = (
             self.attn_cg_support.min_cg_support.value
@@ -121,16 +124,22 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             decode_query_len=self.num_query_per_req,
+            # The parallel draft forward always uses num_query_per_req tokens.
+            # Dynamic K only changes whether this forward is needed.
+            use_dynamic_sd_schedule=False,
         )
 
     def capture(self) -> None:
+        assert self.query_cudagraph_manager is not None
+        if not self.query_cudagraph_manager.needs_capture():
+            logger.info("Skipping %s draft CUDA graph capture.", self._speculator_name)
+            return
         logger.info("Capturing model for %s speculator...", self._speculator_name)
         # Reset sampling indices to zero to prevent stale values from prior
         # dummy runs from being baked into the captured graph.
         self.sample_indices.zero_()
         self.sample_pos.zero_()
         self.sample_idx_mapping.zero_()
-        assert self.query_cudagraph_manager is not None
         self.query_cudagraph_manager.capture(
             self._generate_draft,
             self.input_buffers,
