@@ -1,6 +1,6 @@
 # JS² vLLM backend
 
-This repository contains the modified vLLM backend used by
+This repository is the modified vLLM backend component of
 [JS²](https://github.com/Wenz0101/JS2). It adds runtime control of speculative
 decoding so the JS² scheduler can adapt inference to changing load.
 
@@ -146,10 +146,19 @@ for throughput measurements.
 Local launch scripts and datasets used during development are not tracked in
 this branch. Replace the placeholder model paths above with your own files.
 
-## About JS²
+## Citation
 
-[JS²](https://arxiv.org/abs/2611.38629) jointly schedules agent tasks by
-their estimated remaining steps and adapts speculative decoding to serving
-load. Its goal is to reduce end-to-end task completion time by addressing both
-queueing and decoding delays. The [JS² project repository](https://github.com/Wenz0101/JS2)
-contains the scheduler; this repository provides its modified vLLM backend.
+If you use this backend as part of JS², please cite the
+[JS² paper](https://arxiv.org/abs/2611.38629):
+
+```bibtex
+@misc{wen2026js2,
+  title={JS$^2$: Joint Scheduling and Speculative Decoding for Efficient Agentic LLM Inference},
+  author={Zijian Wen and Liangkun Chen and Jiamin Cao and Ennan Zhai and Songjun Huang and Xu Chen and Xiaoxi Zhang},
+  year={2026},
+  eprint={2611.38629},
+  archivePrefix={arXiv},
+  primaryClass={cs.AI},
+  url={https://arxiv.org/abs/2611.38629}
+}
+```
