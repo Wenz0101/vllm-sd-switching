@@ -26,6 +26,22 @@ speculative decoding (SD). The upstream vLLM introduction and documentation
 continue below. To inspect the exact source changes, run
 `git diff v0.26.0-original...sd-switch`.
 
+### Which branch should I use?
+
+| Capability | `v0.26.0-original` | `sd-switch` |
+| --- | --- | --- |
+| Code base | Unmodified vLLM snapshot at commit `568afb3a13` | The same snapshot plus this fork's SD switching changes |
+| Start with or without SD | Choose `--speculative-config` when starting the server | Same startup choice |
+| Batch-size-dependent draft length | Supports `num_speculative_tokens_per_batch_size`, including `K=0` | Keeps that schedule and connects it to the runtime switch |
+| Change SD state while serving | No `/v1/engine/speculative_decoding` endpoint | Server-wide `enabled: true/false` endpoint; applies from a later scheduler iteration |
+| Non-SD decode within an SD-configured server | No separately captured non-SD single-token graphs from this fork | Captures and selects extra non-SD CUDA graphs for eligible decode batches |
+| DFlash and DSpark experiments | Original model and draft handling | Additional runtime-switch, zero-K graph-capture, model-layer, and optional timing changes described below |
+
+Use `v0.26.0-original` as the unchanged code baseline and `sd-switch` for
+experiments that change SD state without restarting the server. Install the
+branch you intend to run in the serving environment. The endpoint documented
+below exists only on `sd-switch`.
+
 ### Changes from the original branch
 
 | Area | Change and purpose |
@@ -36,10 +52,6 @@ continue below. To inspect the exact source changes, run
 | CUDA graphs | Separately captures single-token, non-SD decode graphs in an SD-configured engine and dispatches eligible non-SD iterations to them. Dynamic verification lengths use piecewise graphs where required. The V2 capture path skips invalid zero-query draft graphs when the schedule selects `K=0`. |
 | DFlash and DSpark | Adjusts draft graph capture and model layer handling so these methods can use the runtime switch and dynamic `K` path. |
 | Timing | Adds optional `log_draft_verify_time` for DFlash and DSpark. It logs `SPEC_DECODE_TIMING` JSON records for draft and verification phases; GPU synchronization makes these measurements intrusive. |
-
-The batch-size schedule itself exists in the original branch. This fork adds
-the runtime switch and the handling needed to combine it with `K=0` and
-non-SD CUDA graphs.
 
 ### Start a server
 
