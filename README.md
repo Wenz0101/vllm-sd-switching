@@ -21,37 +21,43 @@ For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
 ## SD switching branch
 
-This branch is based on `v0.26.0-original` and adds runtime control of
-speculative decoding (SD). The upstream vLLM introduction and documentation
-continue below. To inspect the exact source changes, run
-`git diff v0.26.0-original...sd-switch`.
+- `v0.26.0-original`: the original vLLM code snapshot used as this project's baseline.
+- `sd-switch`: that snapshot with runtime speculative decoding (SD) switching and related CUDA graph, DFlash, and DSpark changes.
 
-### Which branch should I use?
+### Source changes from `v0.26.0-original`
 
-| Capability | `v0.26.0-original` | `sd-switch` |
-| --- | --- | --- |
-| Code base | Unmodified vLLM snapshot at commit `568afb3a13` | The same snapshot plus this fork's SD switching changes |
-| Start with or without SD | Choose `--speculative-config` when starting the server | Same startup choice |
-| Batch-size-dependent draft length | Supports `num_speculative_tokens_per_batch_size`, including `K=0` | Keeps that schedule and connects it to the runtime switch |
-| Change SD state while serving | No `/v1/engine/speculative_decoding` endpoint | Server-wide `enabled: true/false` endpoint; applies from a later scheduler iteration |
-| Non-SD decode within an SD-configured server | No separately captured non-SD single-token graphs from this fork | Captures and selects extra non-SD CUDA graphs for eligible decode batches |
-| DFlash and DSpark experiments | Original model and draft handling | Additional runtime-switch, zero-K graph-capture, model-layer, and optional timing changes described below |
+The original branch already supports `num_speculative_tokens_per_batch_size`.
+This branch adds the following changes; paths are relative to the repository
+root.
 
-Use `v0.26.0-original` as the unchanged code baseline and `sd-switch` for
-experiments that change SD state without restarting the server. Install the
-branch you intend to run in the serving environment. The endpoint documented
-below exists only on `sd-switch`.
+**Runtime API and scheduling**
 
-### Changes from the original branch
+- [`vllm/entrypoints/openai/completion/api_router.py`](vllm/entrypoints/openai/completion/api_router.py): adds `POST /v1/engine/speculative_decoding` and validates its `enabled` boolean. The response reports whether the engine accepted the switch.
+- [`vllm/v1/engine/async_llm.py`](vllm/v1/engine/async_llm.py): forwards the API request to the engine core.
+- [`vllm/v1/engine/core.py`](vllm/v1/engine/core.py): sets the scheduler's SD state and uses the scheduled iteration's state when collecting draft tokens, including deferred and asynchronous execution.
+- [`vllm/v1/core/sched/scheduler.py`](vllm/v1/core/sched/scheduler.py): snapshots the switch at the start of each iteration. With SD disabled, it removes stale speculative tokens, schedules ordinary token counts, avoids SD lookahead slots, and sets the selected draft length to zero.
+- [`vllm/v1/core/sched/output.py`](vllm/v1/core/sched/output.py): carries the per-iteration `spec_decode_enabled` snapshot to the workers.
+- [`vllm/v1/core/sched/async_scheduler.py`](vllm/v1/core/sched/async_scheduler.py): inserts draft-token placeholders only for iterations with SD enabled.
 
-| Area | Change and purpose |
-| --- | --- |
-| Runtime switch | Adds `POST /v1/engine/speculative_decoding` with `{"enabled": true/false}`. The engine applies the new state to future scheduler iterations, so an existing request can move between SD and ordinary decoding without restarting the server. This is a **server-wide** switch. |
-| Scheduler and workers | Carries the switch state with each scheduled iteration; when disabled, it stops scheduling speculative tokens and lookahead slots, clears stale draft tokens, and skips draft generation. Both the V1 and V2 model runners handle the disabled path. |
-| Dynamic draft length | Integrates the existing upstream `num_speculative_tokens_per_batch_size` setting with the switch. The scheduler selects `K` from the current batch size; `K=0` produces no speculative tokens while the runtime switch remains enabled. |
-| CUDA graphs | Separately captures single-token, non-SD decode graphs in an SD-configured engine and dispatches eligible non-SD iterations to them. Dynamic verification lengths use piecewise graphs where required. The V2 capture path skips invalid zero-query draft graphs when the schedule selects `K=0`. |
-| DFlash and DSpark | Adjusts draft graph capture and model layer handling so these methods can use the runtime switch and dynamic `K` path. |
-| Timing | Adds optional `log_draft_verify_time` for DFlash and DSpark. It logs `SPEC_DECODE_TIMING` JSON records for draft and verification phases; GPU synchronization makes these measurements intrusive. |
+**CUDA graphs and model runners**
+
+- [`vllm/config/vllm.py`](vllm/config/vllm.py): retains `FULL_AND_PIECEWISE` for eligible V1 dynamic SD configurations, allowing a separate full graph for ordinary single-token decode while verification uses piecewise graphs.
+- [`vllm/forward_context.py`](vllm/forward_context.py): adds `uniform_decode_query_len` to CUDA graph batch descriptors so ordinary decode and SD verification use distinct graph keys.
+- [`vllm/v1/cudagraph_dispatcher.py`](vllm/v1/cudagraph_dispatcher.py): builds the extra non-SD capture sizes and padding map, captures single-token full-graph keys, and selects them for eligible non-SD batches. Variable-length verification falls back to piecewise keys.
+- [`vllm/v1/worker/gpu/cudagraph_utils.py`](vllm/v1/worker/gpu/cudagraph_utils.py): filters out zero-query draft graph captures for `K=0` and adds one-token target graph captures to SD-configured V2 engines.
+- [`vllm/v1/worker/gpu_model_runner.py`](vllm/v1/worker/gpu_model_runner.py): updates the V1 runner to follow the per-iteration switch, select the extra non-SD graph for one-token decode, and record optional draft/verify timing.
+- [`vllm/v1/worker/gpu/model_runner.py`](vllm/v1/worker/gpu/model_runner.py): updates the V2 runner to skip draft proposals when SD is off or `K=0`, discard stale draft tokens, choose the one-token full graph where eligible, and record optional timing.
+- [`vllm/v1/worker/gpu/spec_decode/utils.py`](vllm/v1/worker/gpu/spec_decode/utils.py): adds a method to clear retained draft tokens before a later SD re-enable.
+- [`vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py`](vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py): keeps internal autoregressive draft graph captures at their fixed one-token query length, independent of the dynamic target schedule.
+- [`vllm/v1/worker/gpu/spec_decode/dflash/speculator.py`](vllm/v1/worker/gpu/spec_decode/dflash/speculator.py): keeps DFlash draft graph captures at their fixed query shape and skips draft graph capture when every configured K is zero.
+
+**Draft models and profiling**
+
+- [`vllm/model_executor/models/gemma4_dspark.py`](vllm/model_executor/models/gemma4_dspark.py): applies the configured active draft layers consistently to DSpark forward execution and fused KV buffers.
+- [`vllm/model_executor/models/laguna_dflash.py`](vllm/model_executor/models/laguna_dflash.py): applies the configured active layers and matches the fused input-normalization weights to that layer count.
+- [`vllm/config/speculative.py`](vllm/config/speculative.py): adds the optional `log_draft_verify_time` configuration flag for DFlash and DSpark.
+- [`vllm/v1/spec_decode/timing.py`](vllm/v1/spec_decode/timing.py): implements synchronized draft/verify phase timing and emits `SPEC_DECODE_TIMING` JSON records.
+- [`tests/v1/cudagraph/test_cudagraph_dispatch.py`](tests/v1/cudagraph/test_cudagraph_dispatch.py): adds a case for separate SD and non-SD full-graph capture and dispatch.
 
 ### Start a server
 
